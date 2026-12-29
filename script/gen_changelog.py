@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""
-Generate changelog.md content for RedstoneToolkit.
-
-Usage:
-    python3 script/gen_changelog.py [BASE_REF]
-
-BASE_REF defaults to the latest origin release/* tag, falling back to bb754d4.
-Writes result to stdout.
-"""
+"""Generate changelog.md against a base ref (default: latest CHANGELOG_REMOTE release/* tag)."""
 from __future__ import annotations
 
 import os
@@ -17,273 +9,178 @@ import sys
 import tomllib
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
-BASE_DEFAULT = "bb754d4"
+from ruamel.yaml import YAML
+
 REPO = Path.cwd()
 PLATFORM = "modrinth"
+BASE_DEFAULT = "bb754d4"
+FILE_LIST = "file_list.yml"
+SECTIONS = ("enabled_files", "disabled_files", "resource_files")
+ID_KEYS = ("mr_slug", "cf_slug", "name")
 
 
-def run_git(*args: str) -> str:
-    return subprocess.run(
-        ["git", *args],
+def git(*args: str) -> str:
+    return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, encoding="utf-8").stdout
+
+
+def read_blobs(specs: list[str]) -> dict[str, bytes]:
+    if not specs:
+        return {}
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
         cwd=REPO,
+        input=("\n".join(specs) + "\n").encode("utf-8"),
         capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
+    )
+    buf, pos, blobs = proc.stdout, 0, {}
+    for spec in specs:
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header, pos = buf[pos:nl].decode("utf-8", "replace"), nl + 1
+        if header.endswith(" missing"):
+            continue
+        size = int(header.split()[2])
+        blobs[spec], pos = buf[pos : pos + size], pos + size + 1
+    return blobs
 
 
-def resolve_base(cli_base: str | None = None) -> str:
-    if cli_base:
-        return cli_base
-
+def resolve_base() -> str:
+    if len(sys.argv) > 1:
+        return sys.argv[1]
     remote = os.environ.get("CHANGELOG_REMOTE", "origin")
-    tags: list[tuple[str, str]] = []
-    for line in run_git("ls-remote", "--tags", remote, "release/*").splitlines():
-        sha, ref = line.split()[:2]
-        if not ref.endswith("^{}"):
-            tags.append((ref.removeprefix("refs/tags/"), sha))
-
+    tags = [
+        (parts[1].removeprefix("refs/tags/"), parts[0])
+        for line in git("ls-remote", "--tags", remote, "release/*").splitlines()
+        if len(parts := line.split()) >= 2 and not parts[1].endswith("^{}")
+    ]
     if not tags:
         return BASE_DEFAULT
-
-    latest_tag, latest_sha = sorted(
-        tags,
-        key=lambda item: tuple(int(x) for x in re.findall(r"\d+", item[0])),
-    )[-1]
-    return latest_sha or run_git("rev-list", "-n", "1", latest_tag).strip() or BASE_DEFAULT
+    return max(tags, key=lambda t: tuple(map(int, re.findall(r"\d+", t[0]))))[1]
 
 
-def read_pack(path: Path) -> dict:
-    with path.open("rb") as f:
-        return tomllib.load(f)
-
-
-def read_pack_from_git(ref: str, rel_path: str) -> dict | None:
-    content = run_git("show", f"{ref}:{rel_path}")
-    if not content:
-        return None
+def try_toml(src: bytes | Path | None) -> dict[str, Any]:
+    if not src:
+        return {}
     try:
-        return tomllib.loads(content)
-    except tomllib.TOMLDecodeError:
-        return None
+        raw = src.read_text("utf-8") if isinstance(src, Path) else src.decode("utf-8")
+        return tomllib.loads(raw)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
 
 
-def pack_minecraft_version(path: Path, fallback: str) -> str:
-    return str(read_pack(path).get("versions", {}).get("minecraft", fallback))
+def norm(s: str) -> str:
+    return re.sub(r"[\s_-]+", "-", s.strip().lower())
 
 
-def version_sort_key(version: str) -> tuple[tuple[int, int | str], ...]:
-    parts: list[tuple[int, int | str]] = []
-    for piece in re.split(r"([0-9]+)", version):
-        if piece:
-            parts.append((0, int(piece)) if piece.isdigit() else (1, piece))
-    return tuple(parts)
+def ver_key(v: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", v) if p)
 
 
-def current_folders_and_versions() -> tuple[list[str], dict[str, str]]:
-    folders: list[str] = []
-    mc_versions: dict[str, str] = {}
-    for folder_dir in (REPO / PLATFORM).iterdir():
-        pack = folder_dir / "pack.toml"
-        if folder_dir.is_dir() and pack.exists():
-            folders.append(folder_dir.name)
-            mc_versions[folder_dir.name] = pack_minecraft_version(pack, folder_dir.name)
-    folders.sort(key=lambda folder: version_sort_key(mc_versions[folder]))
-    return folders, mc_versions
+def parse_file_list(raw: bytes | None) -> list[tuple[set[str], str, str]]:
+    if not raw:
+        return []
+    data = YAML(typ="safe").load(raw.decode("utf-8")) or {}
+    return [
+        (ids, str(e.get("mr_slug") or e.get("name") or e.get("cf_slug")), str(e.get("name") or e.get("mr_slug") or e.get("cf_slug")))
+        for sec in SECTIONS
+        for e in data.get(sec) or []
+        if isinstance(e, dict) and (ids := {norm(str(e[k])) for k in ID_KEYS if e.get(k)})
+    ]
 
 
-def base_folders_and_versions(base: str) -> dict[str, str]:
-    mc_versions: dict[str, str] = {}
-    for rel in run_git("ls-tree", "-r", "--name-only", base, PLATFORM).splitlines():
-        parts = Path(rel).parts
-        if len(parts) != 3:
-            continue
-        _, folder, filename = parts
-        if filename != "pack.toml":
-            continue
-        pack = read_pack_from_git(base, rel)
-        if pack:
-            mc_versions[folder] = str(pack.get("versions", {}).get("minecraft", folder))
-    return mc_versions
-
-
-def mod_name_from_file(path: Path) -> str | None:
-    try:
-        text = path.read_text()
-    except OSError:
-        return None
-    match = re.search(r'^name = "(.*)"', text, re.MULTILINE)
-    return match.group(1) if match else None
-
-
-def resolve_mod_name(slug: str, folders: list[str]) -> str:
-    for folder in folders:
-        name = mod_name_from_file(REPO / PLATFORM / folder / "mods" / f"{slug}.pw.toml")
-        if name:
-            return name
-    return slug.replace("-", " ").replace("_", " ").title()
-
-
-def normalize_mod_id(value: str) -> str:
-    value = value.strip().strip('"\'')
-    value = re.sub(r"\s+#.*$", "", value).strip()
-    return re.sub(r"[\s_-]+", "-", value.lower())
-
-
-def newly_added_file_list_ids(base: str) -> set[str]:
-    ids: set[str] = set()
-    diff = run_git("diff", "--unified=0", base, "--", "file_list.yml")
-    for line in diff.splitlines():
-        if not line.startswith("+") or line.startswith("+++"):
-            continue
-        match = re.match(r"^\+\s*(?:-\s*)?(mr_slug|cf_slug|name):\s*(.+?)\s*$", line)
-        if match:
-            ids.add(normalize_mod_id(match.group(2)))
-    return ids
-
-
-def removed_file_list_ids(base: str) -> set[str]:
-    ids: set[str] = set()
-    diff = run_git("diff", "--unified=0", base, "--", "file_list.yml")
-    for line in diff.splitlines():
-        if not line.startswith("-") or line.startswith("---"):
-            continue
-        match = re.match(r"^\-\s*(?:-\s*)?(mr_slug|cf_slug|name):\s*(.+?)\s*$", line)
-        if match:
-            ids.add(normalize_mod_id(match.group(2)))
-    return ids
-
-
-def is_new_pack_mod(slug: str, folders: list[str], new_file_list_ids: set[str]) -> bool:
-    if normalize_mod_id(slug) in new_file_list_ids:
-        return True
-    return normalize_mod_id(resolve_mod_name(slug, folders)) in new_file_list_ids
+def fingerprint(data: dict[str, Any]) -> tuple[Any, ...]:
+    dl, mr = data.get("download") or {}, (data.get("update") or {}).get("modrinth") or {}
+    return (data.get("filename"), dl.get("url"), dl.get("hash"), mr.get("version"))
 
 
 def main() -> None:
-    base = resolve_base(sys.argv[1] if len(sys.argv) > 1 else None)
-    folders, current_mc_versions = current_folders_and_versions()
-    base_mc_versions = base_folders_and_versions(base)
-    folder_order = {folder: i for i, folder in enumerate(folders)}
-    new_file_list_ids = newly_added_file_list_ids(base)
-    removed_file_list_ids_set = removed_file_list_ids(base)
-    # Ignore comment/formatting-only edits to existing mod lines
-    added_file_list_ids = new_file_list_ids - removed_file_list_ids_set
-    removed_mods = removed_file_list_ids_set - new_file_list_ids
+    base = resolve_base()
 
-    news_added: list[str] = []
-    news_folders: set[str] = set()
+    # Discover current packs and mod files on disk.
+    curr_mc = {
+        d.name: str(pack.get("versions", {}).get("minecraft", d.name))
+        for d in (REPO / PLATFORM).iterdir()
+        if d.is_dir() and (pack := try_toml(d / "pack.toml"))
+    }
+    folders = sorted(curr_mc, key=lambda f: ver_key(curr_mc[f]))
+    order = {f: i for i, f in enumerate(folders)}
+
+    curr_mods: dict[str, tuple[str, str, dict[str, Any]]] = {}
+    names: dict[tuple[str, str], str] = {}
     for folder in folders:
-        current_mc = current_mc_versions[folder]
-        base_mc = base_mc_versions.get(folder)
-        if base_mc is None or base_mc != current_mc:
-            news_added.append(f"- Added {current_mc}")
-            news_folders.add(folder)
+        mods_dir = REPO / PLATFORM / folder / "mods"
+        for p in sorted(mods_dir.glob("*.pw.toml")) if mods_dir.exists() else ():
+            if data := try_toml(p):
+                slug = p.name.removesuffix(".pw.toml")
+                curr_mods[p.relative_to(REPO).as_posix()] = (folder, slug, data)
+                if data.get("name"):
+                    names[(folder, slug)] = str(data["name"])
 
-    changes_removed = [
-        f"- Removed {base_mc_versions[folder]}"
-        for folder in sorted(base_mc_versions, key=lambda f: version_sort_key(base_mc_versions[f]))
-        if folder not in current_mc_versions
-    ]
+    def mod_name(slug: str, search: list[str], fallback: str | None = None) -> str:
+        return next((names[(f, slug)] for f in search if (f, slug) in names), None) or fallback or slug.replace("-", " ").replace("_", " ").title()
 
-    newly_compatible: dict[str, list[str]] = defaultdict(list)
-    added_mod_paths = run_git(
-        "diff",
-        "--name-only",
-        "--diff-filter=A",
-        base,
-        "--",
-        f"{PLATFORM}/*/mods/*.pw.toml",
-    ).splitlines()
-    # weekly-sync generates the changelog before staging, so freshly installed
-    # mod files are still untracked and invisible to git diff.
-    added_mod_paths += run_git(
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "--",
-        f"{PLATFORM}/*/mods/*.pw.toml",
-    ).splitlines()
-    added_mod_paths = sorted(set(added_mod_paths))
-    for rel in added_mod_paths:
-        path = REPO / rel
+    # Load base file_list.yml, pack.toml files, and shared mod files in one git call.
+    base_packs, base_mods = {}, set()
+    for rel in git("ls-tree", "-r", "--name-only", base, PLATFORM).splitlines():
         parts = Path(rel).parts
-        if len(parts) != 4:
-            continue
-        _, folder, mods_dir, filename = parts
-        if (
-            path.exists()
-            and mods_dir == "mods"
-            and filename.endswith(".pw.toml")
-            and folder in folder_order
-            and folder not in news_folders
-        ):
-            slug = filename.removesuffix(".pw.toml")
-            if not is_new_pack_mod(slug, [folder], added_file_list_ids):
-                newly_compatible[folder].append(slug)
+        if len(parts) == 3 and parts[2] == "pack.toml":
+            base_packs[parts[1]] = rel
+        elif len(parts) == 4 and parts[2] == "mods" and parts[3].endswith(".pw.toml"):
+            base_mods.add(rel)
 
-    added_paths_set = set(added_mod_paths)
+    specs = [f"{base}:{FILE_LIST}", *(f"{base}:{r}" for r in base_packs.values()), *(f"{base}:{r}" for r in sorted(base_mods & curr_mods.keys()))]
+    blobs = read_blobs(specs)
+    base_mc = {f: str(p.get("versions", {}).get("minecraft", f)) for f, r in base_packs.items() if (p := try_toml(blobs.get(f"{base}:{r}")))}
 
-    mod_versions: dict[str, set[str]] = defaultdict(set)
-    changed_paths = run_git(
-        "diff",
-        "--name-only",
-        "--diff-filter=ACMR",
-        base,
-        "--",
-        f"{PLATFORM}/*/mods/*.pw.toml",
-    ).splitlines()
-    for rel in changed_paths:
-        if rel in added_paths_set:
+    base_entries = parse_file_list(blobs.get(f"{base}:{FILE_LIST}"))
+    curr_entries = parse_file_list((REPO / FILE_LIST).read_bytes() if (REPO / FILE_LIST).exists() else None)
+    base_all_ids = {i for ids, _, _ in base_entries for i in ids}
+    curr_all_ids = {i for ids, _, _ in curr_entries for i in ids}
+    added_entries = [e for e in curr_entries if e[0].isdisjoint(base_all_ids)]
+    removed_entries = [e for e in base_entries if e[0].isdisjoint(curr_all_ids)]
+    added_ids = {i for ids, _, _ in added_entries for i in ids}
+
+    news_folders = {f for f in folders if base_mc.get(f) != curr_mc[f]}
+    newly_compat: dict[str, list[str]] = defaultdict(list)
+    mod_folders: dict[str, set[str]] = defaultdict(set)
+    for rel, (folder, slug, data) in curr_mods.items():
+        if folder in news_folders or norm(slug) in added_ids or norm(names.get((folder, slug), "")) in added_ids:
             continue
-        path = REPO / rel
-        parts = Path(rel).parts
-        if len(parts) != 4:
-            continue
-        _, folder, mods_dir, filename = parts
-        if (
-            path.exists()
-            and mods_dir == "mods"
-            and filename.endswith(".pw.toml")
-            and folder in folder_order
-            and folder not in news_folders
-        ):
-            slug = filename.removesuffix(".pw.toml")
-            if not is_new_pack_mod(slug, [folder], added_file_list_ids):
-                mod_versions[slug].add(folder)
+        if rel not in base_mods:
+            newly_compat[folder].append(slug)
+        elif fingerprint(data) != fingerprint(try_toml(blobs.get(f"{base}:{rel}"))):
+            mod_folders[slug].add(folder)
 
     updates: dict[tuple[int, int], list[str]] = defaultdict(list)
-    for slug, version_folders in mod_versions.items():
-        indices = [folder_order[folder] for folder in version_folders]
-        updates[(min(indices), max(indices))].append(slug)
+    for slug, fs in mod_folders.items():
+        idxs = [order[f] for f in fs]
+        updates[(min(idxs), max(idxs))].append(slug)
 
     out = ["## News", ""]
-    out.extend(news_added)
-    for mod_id in sorted(added_file_list_ids):
-        out.append(f"- Added {resolve_mod_name(mod_id, folders)}")
-    if newly_compatible:
+    out += [f"- Added {curr_mc[f]}" for f in folders if f in news_folders]
+    out += [f"- Added {n}" for n in sorted({mod_name(s, folders, d) for _, s, d in added_entries}, key=str.lower)]
+    if newly_compat:
         out.append("- Added newly compatible mods to:")
-        for folder in sorted(newly_compatible, key=lambda f: folder_order[f]):
-            out.append(f"  - {current_mc_versions[folder]}:")
-            for slug in sorted(set(newly_compatible[folder]), key=lambda s: resolve_mod_name(s, [folder]).lower()):
-                out.append(f"    - {resolve_mod_name(slug, [folder])}")
+        for f in sorted(newly_compat, key=order.__getitem__):
+            out.append(f"  - {curr_mc[f]}:")
+            out += [f"    - {mod_name(s, [f])}" for s in sorted(set(newly_compat[f]), key=lambda s: mod_name(s, [f]).lower())]
+
     out += ["", "## Changes", ""]
-    out.extend(changes_removed)
-    for mod_id in sorted(removed_mods):
-        out.append(f"- Removed {resolve_mod_name(mod_id, folders)}")
+    out += [f"- Removed {base_mc[f]}" for f in sorted(base_mc, key=lambda f: ver_key(base_mc[f])) if f not in curr_mc]
+    out += [f"- Removed {n}" for n in sorted({mod_name(s, folders, d) for _, s, d in removed_entries}, key=str.lower)]
+
     out += ["", "## Updates", ""]
+    for start, end in sorted(updates, key=lambda k: (-(k[1] - k[0]), k[0], k[1])):
+        rng = folders[start : end + 1]
+        a, b = curr_mc[rng[0]], curr_mc[rng[-1]]
+        out.append(f"- {a}-{b}:" if a != b else f"- {a}:")
+        out += [f"  - {mod_name(s, rng)}" for s in sorted(updates[(start, end)], key=lambda s: mod_name(s, rng).lower())]
 
-    for start, end in sorted(updates, key=lambda key: (-(key[1] - key[0] + 1), key[0], key[1])):
-        range_folders = folders[start : end + 1]
-        start_mc = current_mc_versions[range_folders[0]]
-        end_mc = current_mc_versions[range_folders[-1]]
-        label = f"{start_mc}-{end_mc}:" if start_mc != end_mc else f"{start_mc}:"
-        out.append(f"- {label}")
-        for slug in sorted(updates[(start, end)], key=lambda s: resolve_mod_name(s, range_folders).lower()):
-            out.append(f"  - {resolve_mod_name(slug, range_folders)}")
-
-    (REPO / "changelog.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+    with (REPO / "changelog.md").open("w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
 
 
 if __name__ == "__main__":
